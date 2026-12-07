@@ -34,7 +34,7 @@ final class ConditionAwareReachability(
   integerTypes: Map[String, (Int, Boolean)] = Map("int" -> (32, true), "unsigned int" -> (32, false)),
   source: Call => Boolean = _ => true
 ) {
-  private val evaluation                           = new ScalarEvaluation(integerTypes)
+  private lazy val evaluation                      = new ScalarEvaluation(integerTypes, typeAliases)
   private implicit val callResolver: ICallResolver = NoResolve
   private case class MethodPlan(
     cfg: Cfg,

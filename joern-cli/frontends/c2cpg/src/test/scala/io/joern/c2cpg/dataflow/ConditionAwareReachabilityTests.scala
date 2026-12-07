@@ -36,6 +36,33 @@ class ConditionAwareReachabilityTests extends C2CpgSuite {
 
   "Condition-aware interprocedural reachability" should {
 
+    "retain clear mapping flag bits through integer typedefs" in {
+      val cpg = code(declarations + """
+        |typedef int protection_t;
+        |int choose_flags(void);
+        |void map_memory(int flags) {
+        |  if (flags & 0x20000)
+        |    malloc(16, 0, M_WAITOK);
+        |}
+        |void typedef_flags_activate(int act) {
+        |  protection_t prot = 3;
+        |  int mapflags = 0;
+        |  if (choose_flags())
+        |    mapflags |= 0x100000;
+        |  if (act == DVACT_RESUME)
+        |    map_memory(prot | (prot << 8) | (2 << 4) | (1 << 12) | mapflags);
+        |}
+        |void overlay_flags_activate(int act) {
+        |  if (act == DVACT_RESUME)
+        |    map_memory(0x20000 | 3);
+        |}
+        |""".stripMargin)
+
+      reach(cpg, "typedef_flags_activate", 2).matches shouldBe empty
+      flags(reach(cpg, "overlay_flags_activate", 2)) shouldBe Set(Some(BigInt(1)))
+      reach(cpg, "overlay_flags_activate", 3).matches shouldBe empty
+    }
+
     "prune a callee branch using the actual argument of each invocation" in {
       val cpg = code(declarations + """
         |void helper(int create) {
