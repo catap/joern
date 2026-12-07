@@ -8,6 +8,7 @@ import io.shiftleft.codepropertygraph.generated.{DispatchTypes, EdgeTypes, Modif
 import org.apache.commons.lang3.StringUtils
 import org.eclipse.cdt.core.dom.ast.*
 import org.eclipse.cdt.core.dom.ast.cpp.*
+import org.eclipse.cdt.internal.core.dom.parser.c.CVariable
 import org.eclipse.cdt.internal.core.dom.parser.cpp.{
   CPPASTAliasDeclaration,
   CPPASTQualifiedName,
@@ -68,8 +69,16 @@ trait AstForTypesCreator { this: AstCreator =>
         val (name_, fullName_) = scopeLocalUniqueName(cleanType(typeDefName), fullName(declarator), "")
         Ast(typeDeclNode(declarator, name_, registerType(fullName_), filename, code(d), alias = Option(tpe)))
       case d if parentIsClassDef(d) =>
-        val tpe = typeForIASTDeclarator(declaration, declarator, index)
-        Ast(memberNode(declarator, name, code(declarator), tpe))
+        val tpe    = typeForIASTDeclarator(declaration, declarator, index)
+        val member = memberNode(declarator, name, code(declarator), tpe)
+        declarator match {
+          case field: IASTFieldDeclarator if field.getBitFieldSize != null =>
+            val tag = NewTag().name("BIT_FIELD").value("true")
+            diffGraph.addNode(tag)
+            diffGraph.addEdge(member, tag, EdgeTypes.TAGGED_BY)
+          case _ =>
+        }
+        Ast(member)
       case d if isAssignmentFromBrokenMacro(d, declarator) && scope.lookupVariable(name).nonEmpty =>
         Ast()
       case _ if declarator.getName.isInstanceOf[ICPPASTQualifiedName] =>
@@ -78,10 +87,11 @@ trait AstForTypesCreator { this: AstCreator =>
         // would pollute the enclosing scope and cause cross-method REF edges.
         Ast()
       case _ =>
-        val tpe  = typeForIASTDeclarator(declaration, declarator, index)
-        val code = codeForDeclarator(declaration, declarator)
-        val node = localNode(declarator, name, code, tpe)
-        safeGetBinding(declarator.getName).foreach(addCLinkageTag(node, _))
+        val tpe     = typeForIASTDeclarator(declaration, declarator, index)
+        val code    = codeForDeclarator(declaration, declarator)
+        val node    = localNode(declarator, name, code, tpe)
+        val binding = safeGetBinding(declarator.getName)
+        binding.foreach(addCLinkageTag(node, _))
         val storageClass = declaration.getDeclSpecifier.getStorageClass match {
           case IASTDeclSpecifier.sc_static => Some("static")
           case IASTDeclSpecifier.sc_extern => Some("extern")
@@ -93,8 +103,21 @@ trait AstForTypesCreator { this: AstCreator =>
           diffGraph.addEdge(node, tag, EdgeTypes.TAGGED_BY)
         }
         scope.addVariable(name, node, tpe, VariableScopeManager.ScopeType.BlockScope)
-        Ast(node)
+        val ast = Ast(node)
+        if (binding.exists(isImmutableCVariable)) {
+          ast.withChild(Ast(NewModifier().modifierType(ModifierTypes.FINAL)))
+        } else ast
     }
+  }
+
+  private def isImmutableCVariable(binding: IBinding): Boolean = binding match {
+    case variable: CVariable =>
+      safeCdtCall(variable.getType).exists {
+        case qualified: IQualifierType => qualified.isConst && !qualified.isVolatile
+        case pointer: IPointerType     => pointer.isConst && !pointer.isVolatile
+        case _                         => false
+      }
+    case _ => false
   }
 
   private def astForIASTInitializer(
@@ -475,6 +498,19 @@ trait AstForTypesCreator { this: AstCreator =>
         typeDeclNode(c, name, fullName, filename, codeString, inherits = baseClassList, alias = alias)
       case other =>
         typeDeclNode(other, name, fullName, filename, codeString, alias = alias)
+    }
+
+    if (!typeSpecifier.isInstanceOf[ICPPASTCompositeTypeSpecifier]) {
+      val kind = typeSpecifier.getKey match {
+        case IASTCompositeTypeSpecifier.k_struct => Some("struct")
+        case IASTCompositeTypeSpecifier.k_union  => Some("union")
+        case _                                   => None
+      }
+      kind.foreach { value =>
+        val tag = NewTag().name("AGGREGATE_KIND").value(value)
+        diffGraph.addNode(tag)
+        diffGraph.addEdge(typeDecl, tag, EdgeTypes.TAGGED_BY)
+      }
     }
 
     val typeRefNodeMaybe = typeRefIdStack.headOption match {
