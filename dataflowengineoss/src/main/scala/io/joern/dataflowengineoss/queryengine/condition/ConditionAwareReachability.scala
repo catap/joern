@@ -323,8 +323,7 @@ final class ConditionAwareReachability(
             second  <- members.find(_.name == b)
           } yield Vector(first, second).forall { member =>
             canonicalType(member.typeFullName).exists { name =>
-              !name.contains("[") &&
-              (name.contains("*") || evaluation.convert(ScalarValue.exact(0), name).constant.nonEmpty)
+              !name.contains("[")
             }
           }
           !distinct.contains(true)
@@ -436,7 +435,13 @@ final class ConditionAwareReachability(
         Operators.logicalOr,
         Operators.equals,
         Operators.notEquals,
-        Operators.cast
+        Operators.cast,
+        Operators.and,
+        Operators.fieldAccess,
+        Operators.indirectFieldAccess,
+        Operators.indirection,
+        Operators.indexAccess,
+        Operators.indirectIndexAccess
       )(call.name))
     }
   )
@@ -910,6 +915,7 @@ final class ConditionAwareReachability(
               .getOrElse(state)
           case call: Call if call.name == Operators.logicalNot =>
             call.argument.headOption.map(refine(_, state, !truth)).getOrElse(state)
+          case call: Call if call.name == Operators.and => refineBits(call, state, truth)
           case call: Call if call.name == Operators.logicalAnd || call.name == Operators.logicalOr =>
             val arguments   = call.argument.toVector.sortBy(_.argumentIndex)
             val conjunction = call.name == Operators.logicalAnd
@@ -937,34 +943,44 @@ final class ConditionAwareReachability(
                       case _ => current
                     }
                 if (value.truth.contains(false)) remember(target, refined, !equal) else refined
+              case (current, (target: Call, actual)) if read(actual, state, Set.empty).truth.contains(false) =>
+                refine(target, current, !equal)
               case (current, _) => current
             }
           case _ => state
         }
     }
 
-    def refineEdge(edge: CfgEdge, state: State, truth: Boolean): State = edge.src match {
-      case call: Call if call.name == Operators.and =>
-        val arguments = call.argument.toVector.sortBy(_.argumentIndex)
-        arguments.zip(arguments.reverse).foldLeft(state) {
-          case (result, (identifier: Identifier, mask)) =>
-            read(mask, result, Set.empty).value.constant.filter(bits => !truth || bits.bitCount == 1) match {
-              case Some(bits) =>
-                val ids = identifier.refsTo.map(_.id).toSet
-                result.updated(
-                  ids,
-                  tracked => {
-                    val value = tracked.value
-                    tracked.copy(value =
-                      if (truth) ScalarValue(value.knownZero & ~bits, value.knownOne | bits)
-                      else ScalarValue(value.knownZero | bits, value.knownOne & ~bits)
-                    )
+    def refineBits(call: Call, state: State, truth: Boolean): State = {
+      val arguments = call.argument.toVector.sortBy(_.argumentIndex)
+      arguments.zip(arguments.reverse).foldLeft(state) {
+        case (result, (target, mask)) if observableType(expressionType(target)) =>
+          read(mask, result, Set.empty).value.constant.filter(bits => !truth || bits.bitCount == 1) match {
+            case Some(bits) =>
+              location(target, result, Set.empty)
+                .filter(_.isExact)
+                .map { cell =>
+                  val tracked  = read(target, result, Set.empty)
+                  val value    = tracked.value
+                  val selected = bits & value.mask
+                  val refined  = tracked.copy(value =
+                    if (truth) ScalarValue(value.knownZero & ~selected, value.knownOne | selected, value.width)
+                    else ScalarValue(value.knownZero | selected, value.knownOne & ~selected, value.width)
+                  )
+                  val locals = target match {
+                    case identifier: Identifier => result.updated(identifier.refsTo.map(_.id).toSet, _ => refined)
+                    case _                      => result
                   }
-                )
-              case _ => result
-            }
-          case (result, _) => result
-        }
+                  locals.copy(memory = locals.memory.updated(cell, refined))
+                }
+                .getOrElse(result)
+            case _ => result
+          }
+        case (result, _) => result
+      }
+    }
+
+    def refineEdge(edge: CfgEdge, state: State, truth: Boolean): State = edge.src match {
       case expression: Expression => refine(expression, state, truth)
       case _                      => state
     }

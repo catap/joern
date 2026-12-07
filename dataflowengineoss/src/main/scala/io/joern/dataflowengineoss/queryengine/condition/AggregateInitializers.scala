@@ -86,9 +86,7 @@ private[condition] final class AggregateInitializers(cpg: Cpg) {
           val signatures = variants.map(_.map(member => (member.name, member.typeFullName))).distinct
           if (
             signatures.size != 1 || variants.exists(_.exists(_.tag.nameExact("BIT_FIELD").nonEmpty)) ||
-            variants.head.exists(member =>
-              member.name.isEmpty || member.typeFullName == "ANY" || volatileType(member.typeFullName, Set.empty)
-            ) ||
+            variants.head.exists(member => member.name.isEmpty || member.typeFullName == "ANY") ||
             variants.head.map(_.name).distinct.size != variants.head.size
           ) None
           else Some(variants.head)
@@ -101,13 +99,6 @@ private[condition] final class AggregateInitializers(cpg: Cpg) {
       }
     }
   }
-
-  private def volatileType(typeName: String, seen: Set[String]): Boolean =
-    seen(typeName) || typeName.split("\\W+").contains("volatile") ||
-      types
-        .getOrElse(typeName, Vector.empty)
-        .flatMap(_.aliasTypeFullName)
-        .exists(alias => volatileType(alias, seen + typeName))
 
   private def values(initializer: Call, fields: Vector[Member]): Option[Map[String, InitialValue]] = {
     val positions = fields.zipWithIndex.map((member, index) => member.name -> index).toMap
