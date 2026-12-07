@@ -414,7 +414,7 @@ trait AstForExpressionsCreator { this: AstCreator =>
         operatorMethod,
         DispatchTypes.STATIC_DISPATCH,
         None,
-        Some(Defines.Any)
+        Some(registerType(safeGetExpressionType(unary)))
       )
       val operand = nullSafeAst(unary.getOperand)
       callAst(cpgUnary, List(operand))
