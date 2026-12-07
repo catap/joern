@@ -89,6 +89,7 @@ trait AstForPrimitivesCreator { this: AstCreator =>
               case id: IASTName         => safeGetBinding(id)
               case _                    => None
             }
+            binding.foreach(addCLinkageTag(node, _))
             binding.flatMap(enumMembers.get) match {
               case Some(member) => diffGraph.addEdge(node, member, EdgeTypes.REF)
               case None => scope.addVariableReference(identifierName, node, tpe, EvaluationStrategies.BY_REFERENCE)
