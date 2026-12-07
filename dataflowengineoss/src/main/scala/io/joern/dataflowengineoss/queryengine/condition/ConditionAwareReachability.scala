@@ -285,6 +285,29 @@ final class ConditionAwareReachability(
     }
   }
 
+  private def overlaps(left: MemoryAddress, right: MemoryAddress): Boolean = {
+    if (!left.overlaps(right)) false
+    else {
+      val prefix = left.path.zip(right.path).takeWhile((a, b) => a == b).map(_._1)
+      (left.path.lift(prefix.size), right.path.lift(prefix.size)) match {
+        case (Some(MemoryElement.Field(a)), Some(MemoryElement.Field(b))) =>
+          val distinct = for {
+            owner   <- cellType(left.copy(path = prefix))
+            members <- aggregateInitializers.members(owner)
+            first   <- members.find(_.name == a)
+            second  <- members.find(_.name == b)
+          } yield Vector(first, second).forall { member =>
+            canonicalType(member.typeFullName).exists { name =>
+              !name.contains("[") &&
+              (name.contains("*") || evaluation.convert(ScalarValue.exact(0), name).constant.nonEmpty)
+            }
+          }
+          !distinct.contains(true)
+        case _ => true
+      }
+    }
+  }
+
   private val readOnlyOperators = Set(
     Operators.plus,
     Operators.minus,
@@ -713,13 +736,14 @@ final class ConditionAwareReachability(
           .get(argument.argumentIndex)
           .exists(stablePointer)
       }
-      val entryFacts     = if (sameMethod.nonEmpty) Map.empty[SharedStorageKey, Boolean] else sharedFacts
+      val entryFacts     = sharedFacts
       val entryMemory    = if (sameMethod.nonEmpty) Map.empty[MemoryAddress, Tracked] else memory
       val (key, initial) = sameMethod match {
         case Some(previous) if previous.inputs != inputs && !constantArguments =>
           val specialization = inputs.map(value => if (stablePointer(value)) value else unknown)
-          Key(method, specialization, recursive = true) -> previous.inputs.zip(inputs).map { (previous, actual) =>
-            if (stablePointer(actual)) actual else previous.join(actual)
+          Key(method, specialization, sharedFacts = entryFacts, recursive = true) -> previous.inputs.zip(inputs).map {
+            (previous, actual) =>
+              if (stablePointer(actual)) actual else previous.join(actual)
           }
         case _ => Key(method, inputs, entryFacts, entryMemory) -> inputs
       }
@@ -772,7 +796,7 @@ final class ConditionAwareReachability(
           case MemoryObject.SharedObject(key) => modified.sharedTruths - key
           case _                              => modified.sharedTruths
         }
-        val remaining = modified.memory.filterNot((address, _) => cell.overlaps(address))
+        val remaining = modified.memory.filterNot((address, _) => overlaps(cell, address))
         modified.copy(
           sharedTruths = shared,
           memory =
@@ -1127,7 +1151,7 @@ final class ConditionAwareReachability(
             returnOpaqueEffects ||= before.opaqueEffects
             returnUncertain ||= before.uncertain
             None
-          case _: Unknown => Some(invalidateEffects(before, escapedIds).copy(uncertain = true))
+          case _: Unknown => Some(invalidateEffects(before, before.locals.keySet).copy(uncertain = true))
           case control: ControlStructure
               if control.controlStructureType == ControlStructureTypes.GOTO &&
                 successors.getOrElse(node.id, List.empty).size > 1 =>
