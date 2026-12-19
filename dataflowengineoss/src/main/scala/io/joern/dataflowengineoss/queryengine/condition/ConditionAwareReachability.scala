@@ -29,10 +29,15 @@ final case class ConditionResult(
   edges: Vector[ConditionCallEdge]
 )
 
+/** @param fixedGlobals
+  *   Global integer values assumed constant throughout traversal, including opaque effects. Known contradictory writes
+  *   reject the assumption.
+  */
 final class ConditionAwareReachability(
   cpg: Cpg,
   integerTypes: Map[String, (Int, Boolean)] = Map("int" -> (32, true), "unsigned int" -> (32, false)),
-  source: Call => Boolean = _ => true
+  source: Call => Boolean = _ => true,
+  fixedGlobals: Map[Declaration, BigInt] = Map.empty
 ) {
   private lazy val evaluation                      = new ScalarEvaluation(integerTypes, typeAliases)
   private implicit val callResolver: ICallResolver = NoResolve
@@ -163,6 +168,26 @@ final class ConditionAwareReachability(
     }
   }
 
+  private val fixedGlobalValues = fixedGlobals.toVector
+    .map { (declaration, value) =>
+      val key = sharedStorage.key(declaration)
+      require(key.nonEmpty, s"Fixed global is not shared storage: ${declaration.name}")
+      val converted = evaluation.convert(ScalarValue.exact(value), declarationType(declaration))
+      require(converted.constant.nonEmpty, s"Fixed global must have an integer type: ${declaration.name}")
+      sharedDeclarations.getOrElseUpdate(key.get, declaration)
+      key.get -> Tracked(converted)
+    }
+    .groupMap(_._1)(_._2)
+    .map { (key, values) =>
+      require(values.distinct.size == 1, s"Conflicting fixed values for global: $key")
+      key -> values.head
+    }
+
+  private def fixedGlobal(address: MemoryAddress): Option[Tracked] = address.root match {
+    case MemoryObject.SharedObject(key) if address.path.isEmpty => fixedGlobalValues.get(key)
+    case _                                                      => None
+  }
+
   private def plan(method: Method): MethodPlan = plans.getOrElseUpdate(
     method, {
       val cfg =
@@ -250,7 +275,7 @@ final class ConditionAwareReachability(
   private def stored(address: MemoryAddress, state: State, seen: Set[Long]): Option[Tracked] = {
     if (!address.isExact || cellType(address).forall(name => !observableType(name))) None
     else
-      state.memory.get(address).orElse {
+      fixedGlobal(address).orElse(state.memory.get(address)).orElse {
         address.root match {
           case MemoryObject.SharedObject(key) =>
             for {
@@ -511,10 +536,18 @@ final class ConditionAwareReachability(
           )
         )
         .getOrElse(unknown)
-    } else
-      state.values.getOrElse(
-        expression.id,
-        expression match {
+    } else {
+      val fixed = expression match {
+        case identifier: Identifier if fixedGlobals.nonEmpty =>
+          identifier.refsTo.toVector match {
+            case Vector(declaration) => address(declaration, state).flatMap(fixedGlobal)
+            case _                   => None
+          }
+        case _ => None
+      }
+      fixed
+        .orElse(state.values.get(expression.id))
+        .getOrElse(expression match {
           case node: Literal          => literal(node)
           case identifier: Identifier => identifierValue(identifier, state, seen)
           case reference: MethodRef   =>
@@ -531,8 +564,8 @@ final class ConditionAwareReachability(
             val arguments = call.argument.toVector.sortBy(_.argumentIndex).map(read(_, state, seen + expression.id))
             operator(call, arguments, state, seen + expression.id)
           case _ => unknown
-        }
-      )
+        })
+    }
   }
 
   private def operator(call: Call, arguments: Vector[Tracked], state: State, seen: Set[Long]): Tracked = {
@@ -781,6 +814,12 @@ final class ConditionAwareReachability(
     }
 
     def store(state: State, cell: MemoryAddress, value: Tracked, escaped: Set[Long]): State = {
+      fixedGlobal(cell).foreach { expected =>
+        require(
+          !value.value.matchesBits(expected.value.mask, expected.value.constant.get).contains(false),
+          s"Write contradicts fixed global: $cell"
+        )
+      }
       val unresolved = cell.root match {
         case MemoryObject.SharedObject(_: SharedStorageKey.DeclarationKey) => true
         case _                                                             => false
@@ -1031,6 +1070,7 @@ final class ConditionAwareReachability(
                 else if (assignment || increment) {
                   actualNodes.headOption.flatMap(location(_, before, Set(call.id))) match {
                     case Some(cell) =>
+                      require(!increment || fixedGlobal(cell).isEmpty, s"Increment contradicts fixed global: $cell")
                       val storedValue = if (increment) unknown else result
                       val modified    = store(before, cell, storedValue, escapedIds)
                       val initialized = for {
