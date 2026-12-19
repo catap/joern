@@ -726,7 +726,7 @@ class ConditionAwareReachabilityTests extends C2CpgSuite {
       reach(cpg, "boolean_return_activate", 3).matches shouldBe empty
     }
 
-    "retain an uncertain path after a helper mutates captured global storage" in {
+    "propagate a helper's writes to shared global storage" in {
       val cpg = code(declarations + """
         |int shared_state;
         |void change_shared(void) {
@@ -744,7 +744,7 @@ class ConditionAwareReachabilityTests extends C2CpgSuite {
 
       val resume = reach(cpg, "shared_activate", 2)
       flags(resume) shouldBe Set(Some(BigInt(1)))
-      resume.matches.forall(_.uncertain) shouldBe true
+      resume.matches.exists(_.uncertain) shouldBe false
       reach(cpg, "shared_activate", 3).matches shouldBe empty
     }
 
