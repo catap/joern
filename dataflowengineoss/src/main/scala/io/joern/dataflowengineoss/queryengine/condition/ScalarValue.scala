@@ -16,6 +16,7 @@ import io.shiftleft.codepropertygraph.generated.nodes.{
 import io.shiftleft.semanticcpg.language.*
 import io.shiftleft.semanticcpg.language.operatorextension.allAssignmentTypes
 
+import scala.collection.mutable
 import scala.util.Try
 
 final case class ScalarValue(knownZero: BigInt, knownOne: BigInt, width: Int = 64) {
@@ -87,7 +88,10 @@ object ScalarValue {
   def boolean(value: Boolean): ScalarValue = exact(if (value) BigInt(1) else BigInt(0))
 }
 
-final class ScalarEvaluation(integerTypes: Map[String, (Int, Boolean)] = Map.empty) {
+final class ScalarEvaluation(
+  integerTypes: Map[String, (Int, Boolean)] = Map.empty,
+  typeAliases: Map[String, Seq[String]] = Map.empty
+) {
   import ScalarValue.*
 
   private case class IntegerType(width: Int, signed: Boolean)
@@ -102,6 +106,10 @@ final class ScalarEvaluation(integerTypes: Map[String, (Int, Boolean)] = Map.emp
     require(width > 0 && width <= 64)
     normalizeType(name) -> IntegerType(width, signed)
   }
+  private val aliases = typeAliases.toVector
+    .groupMap(pair => normalizeType(pair._1))(_._2)
+    .map { case (name, targets) => name -> targets.flatten.map(normalizeType).distinct }
+  private val resolvedTypes = mutable.Map.empty[String, Option[IntegerType]]
 
   private val integerToken = "([+-]?)(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)([uUlL]*)".r
   private val suffixes     = Set("", "u", "l", "ll", "ul", "ull", "lu", "llu")
@@ -156,7 +164,7 @@ final class ScalarEvaluation(integerTypes: Map[String, (Int, Boolean)] = Map.emp
   }
 
   def convert(value: ScalarValue, typeFullName: String): ScalarValue = {
-    types.get(normalizeType(typeFullName)) match {
+    integerType(typeFullName) match {
       case Some(tpe) => convertInteger(value, tpe)
       case None      => Unknown
     }
@@ -335,7 +343,7 @@ final class ScalarEvaluation(integerTypes: Map[String, (Int, Boolean)] = Map.emp
       node match {
         case call: Call =>
           val visited                                   = seen + node.id
-          val direct                                    = types.get(normalizeType(call.typeFullName))
+          val direct                                    = integerType(call.typeFullName)
           lazy val arguments                            = call.argument.toVector.sortBy(_.argumentIndex)
           def argument(index: Int): Option[IntegerType] =
             arguments.lift(index).flatMap(expressionIntegerType(_, visited))
@@ -348,7 +356,7 @@ final class ScalarEvaluation(integerTypes: Map[String, (Int, Boolean)] = Map.emp
             else if (call.name == Operators.cast) {
               arguments
                 .collectFirst { case ref: TypeRef => ref }
-                .flatMap(ref => types.get(normalizeType(ref.typeFullName)))
+                .flatMap(ref => integerType(ref.typeFullName))
             } else if (shifts.contains(call.name)) promoted(0)
             else if (binaryArithmetic.contains(call.name)) common(0, 1)
             else if (Set(Operators.plus, Operators.minus, Operators.not).contains(call.name)) promoted(0)
@@ -362,7 +370,7 @@ final class ScalarEvaluation(integerTypes: Map[String, (Int, Boolean)] = Map.emp
                 .flatMap(expressionIntegerType(_, visited))
             } else None
           inferred.orElse(direct)
-        case _ => expressionType(node).flatMap(name => types.get(normalizeType(name)))
+        case _ => expressionType(node).flatMap(integerType)
       }
   }
 
@@ -370,7 +378,7 @@ final class ScalarEvaluation(integerTypes: Map[String, (Int, Boolean)] = Map.emp
     case value: Call       => Some(value.typeFullName)
     case value: Identifier =>
       val direct = value.typeFullName
-      if (types.contains(normalizeType(direct))) Some(direct)
+      if (integerType(direct).nonEmpty) Some(direct)
       else
         value.refsTo.toVector match {
           case Vector(declaration: Local)             => Some(declaration.typeFullName)
@@ -399,7 +407,24 @@ final class ScalarEvaluation(integerTypes: Map[String, (Int, Boolean)] = Map.emp
   }
 
   private def convertKnown(value: ScalarValue, typeFullName: String): ScalarValue =
-    types.get(normalizeType(typeFullName)).map(convertInteger(value, _)).getOrElse(value)
+    integerType(typeFullName).map(convertInteger(value, _)).getOrElse(value)
+
+  private def integerType(name: String): Option[IntegerType] = {
+    def resolve(tpe: String, seen: Set[String]): Option[IntegerType] = {
+      if (seen(tpe)) None
+      else
+        types.get(tpe).orElse {
+          aliases.get(tpe).flatMap { targets =>
+            targets.map(resolve(_, seen + tpe)).distinct match {
+              case Vector(Some(result)) => Some(result)
+              case _                    => None
+            }
+          }
+        }
+    }
+    val normalized = normalizeType(name)
+    resolvedTypes.getOrElseUpdate(normalized, resolve(normalized, Set.empty))
+  }
 
   private def convertInteger(value: ScalarValue, tpe: IntegerType): ScalarValue = {
     if (tpe.width == 1 && !tpe.signed) value.truth.map(boolean).getOrElse(Unknown)

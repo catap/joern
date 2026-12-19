@@ -153,6 +153,45 @@ class ScalarValueTests extends AnyWordSpec with Matchers {
       evaluation.convert(exact(1), "unknown_integer") shouldBe Unknown
     }
 
+    "resolve integer typedefs for assignments, shifts and conversions" in {
+      val aliases = new ScalarEvaluation(
+        Map("int" -> (32, true), "unsigned int" -> (32, false)),
+        Map(
+          "protection"        -> Vector("int"),
+          "nested_protection" -> Vector("const protection"),
+          "unsigned_flags"    -> Vector("unsigned int")
+        )
+      )
+      val assignment = call(Operators.assignment, "void", Vector("nested_protection", "int"))
+      val assigned   = aliases.operator(assignment, Vector(Unknown, exact(3)))
+      assigned.constant shouldBe Some(BigInt(3))
+      val shift = call(Operators.shiftLeft, "ANY", Vector("nested_protection", "int"))
+      aliases.operator(shift, Vector(assigned, exact(8))).constant shouldBe Some(BigInt(768))
+      aliases.convert(exact(-1), "unsigned_flags").constant shouldBe Some(BigInt("4294967295"))
+      val cast = call(Operators.cast, "unsigned_flags")
+      aliases.operator(cast, Vector(Unknown, exact(-1))).constant shouldBe Some(BigInt("4294967295"))
+    }
+
+    "reject ambiguous, cyclic and unresolved integer typedefs" in {
+      val aliases = new ScalarEvaluation(
+        Map("int" -> (32, true), "unsigned int" -> (32, false)),
+        Map(
+          "consistent" -> Vector("int", "const int"),
+          "conflict"   -> Vector("int", "unsigned int"),
+          "incomplete" -> Vector("int", "missing"),
+          "cycle_a"    -> Vector("cycle_b"),
+          "cycle_b"    -> Vector("cycle_a"),
+          "long_alias" -> Vector("long")
+        )
+      )
+      aliases.convert(exact(3), "consistent").constant shouldBe Some(BigInt(3))
+      for (tpe <- List("conflict", "incomplete", "cycle_a", "cycle_b", "long_alias", "missing")) {
+        aliases.convert(exact(3), tpe) shouldBe Unknown
+        val assignment = call(Operators.assignment, "void", Vector(tpe, "int"))
+        aliases.operator(assignment, Vector(Unknown, exact(3))) shouldBe Unknown
+      }
+    }
+
     "evaluate arithmetic only when the target type and result are defined" in {
       evaluate(Operators.addition, exact(3), exact(4)).constant shouldBe Some(BigInt(7))
       evaluate(Operators.addition, exact(BigInt("2147483647")), exact(1)) shouldBe Unknown
