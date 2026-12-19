@@ -198,12 +198,35 @@ final class ConditionAwareReachability(
         cfg.edges.groupBy(_.src.id),
         method.controlStructure.condition.map(_.id).toSet,
         method.controlStructure.isSwitch.condition.map(_.id).toSet,
-        method.call.nameExact(Operators.addressOf).argument(1).ast.isIdentifier.refsTo.map(_.id).toSet,
+        method.call.nameExact(Operators.addressOf).argument(1).flatMap(escapedSlot).toSet,
         method.parameter.toVector.sortBy(_.index),
         method.local.toVector
       )
     }
   )
+
+  private def escapedSlot(expression: Expression): Set[Long] = expression match {
+    case identifier: Identifier                                   => identifier.refsTo.map(_.id).toSet
+    case call: Call if call.dispatchType == DispatchTypes.INLINED =>
+      call.macroExpansion
+        .collect { case expanded: Expression => expanded }
+        .toVector
+        .lastOption
+        .map(escapedSlot)
+        .getOrElse(Set.empty)
+    case call: Call if call.name == Operators.fieldAccess =>
+      call.argumentOption(1).map(escapedSlot).getOrElse(Set.empty)
+    case call: Call
+        if Set(
+          Operators.indirectFieldAccess,
+          Operators.indirection,
+          Operators.indexAccess,
+          Operators.indirectIndexAccess
+        )(call.name) =>
+      Set.empty
+    case block: Block => AccessPathHandling.lastExpressionInBlock(block).map(escapedSlot).getOrElse(Set.empty)
+    case _            => expression.ast.isIdentifier.refsTo.map(_.id).toSet
+  }
 
   def value(expression: Expression): ScalarValue = read(expression, State(Map.empty), Set.empty).value
 

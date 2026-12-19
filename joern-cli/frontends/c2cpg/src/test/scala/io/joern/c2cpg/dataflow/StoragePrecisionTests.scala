@@ -123,6 +123,53 @@ class StoragePrecisionTests extends C2CpgSuite {
         Set("malloc(32, 0, M_WAITOK)")
     }
 
+    "preserve a pointer parameter when a helper receives an address inside its pointee" in {
+      val cpg = code(declarations + """
+        |struct state { int flags; int other; };
+        |void touch(int *value) { *value = 1; }
+        |void inspect(struct state *pointer) {
+        |  touch(&pointer->other);
+        |  if ((pointer->flags & 2) == 0)
+        |    malloc(16, 0, M_WAITOK);
+        |}
+        |void pointee_address_activate(void *self, int act) {
+        |  if (act != DVACT_RESUME)
+        |    return;
+        |  struct state state;
+        |  state.flags = 2;
+        |  state.other = 0;
+        |  inspect(&state);
+        |}
+        |""".stripMargin)
+
+      reach(cpg, "pointee_address_activate").matches shouldBe empty
+    }
+
+    "use the replacement object when a helper receives the pointer variable address" in {
+      val cpg = code(declarations + """
+        |struct state { int flags; int other; };
+        |void replace(struct state **slot, struct state *replacement) {
+        |  *slot = replacement;
+        |}
+        |void inspect_replaced(struct state *pointer, struct state *replacement) {
+        |  replace(&pointer, replacement);
+        |  if ((pointer->flags & 2) == 0)
+        |    malloc(32, 0, M_WAITOK);
+        |}
+        |void pointer_address_activate(void *self, int act) {
+        |  if (act != DVACT_RESUME)
+        |    return;
+        |  struct state original, replacement;
+        |  original.flags = 2;
+        |  replacement.flags = 0;
+        |  inspect_replaced(&original, &replacement);
+        |}
+        |""".stripMargin)
+
+      reach(cpg, "pointer_address_activate").matches.map(_.call.code).toSet shouldBe
+        Set("malloc(32, 0, M_WAITOK)")
+    }
+
     "retain allocations after overlapping union writes and bitfield truncation" in {
       val cpg = code(declarations + """
         |union aliases { unsigned int flags; char status; };
