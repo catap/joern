@@ -36,6 +36,8 @@ final class ConditionAwareReachability(
 ) {
   private lazy val evaluation                      = new ScalarEvaluation(integerTypes, typeAliases)
   private implicit val callResolver: ICallResolver = NoResolve
+  private val sharedStorage                        = new SharedStorage(cpg)
+  private type SharedFacts = Map[SharedStorageKey, Boolean]
   private case class MethodPlan(
     cfg: Cfg,
     successors: Map[Long, List[CfgEdge]],
@@ -85,7 +87,8 @@ final class ConditionAwareReachability(
     values: Map[Long, Tracked] = Map.empty,
     returned: Option[Tracked] = None,
     uncertain: Boolean = false,
-    truths: Map[Long, Boolean] = Map.empty
+    truths: Map[Long, Boolean] = Map.empty,
+    sharedTruths: SharedFacts = Map.empty
   ) {
     def updated(ids: Iterable[Long], update: Tracked => Tracked): State = {
       var next = locals
@@ -126,7 +129,8 @@ final class ConditionAwareReachability(
           case _                  => Some(unknown)
         },
         uncertain || other.uncertain,
-        truths.filter((id, value) => other.truths.get(id).contains(value))
+        truths.filter((id, value) => other.truths.get(id).contains(value)),
+        commonFacts(sharedTruths, other.sharedTruths)
       )
     }
   }
@@ -150,12 +154,43 @@ final class ConditionAwareReachability(
 
   def value(expression: Expression): ScalarValue = read(expression, State(Map.empty), Set.empty).value
 
-  private def shared(local: Local): Boolean = sharedLocals.getOrElseUpdate(
-    local.id,
-    local.closureBindingId.nonEmpty || local.tag
-      .nameExact("STORAGE_CLASS")
-      .value
-      .exists(value => value == "static" || value == "extern")
+  private def shared(local: Local): Boolean = sharedLocals.getOrElseUpdate(local.id, sharedStorage.key(local).nonEmpty)
+
+  private def commonFacts(left: SharedFacts, right: SharedFacts): SharedFacts =
+    left.filter((key, value) => right.get(key).contains(value))
+
+  private val readOnlyOperators = Set(
+    Operators.plus,
+    Operators.minus,
+    Operators.addition,
+    Operators.subtraction,
+    Operators.multiplication,
+    Operators.division,
+    Operators.modulo,
+    Operators.and,
+    Operators.or,
+    Operators.xor,
+    Operators.not,
+    Operators.shiftLeft,
+    Operators.arithmeticShiftRight,
+    Operators.logicalShiftRight,
+    Operators.logicalNot,
+    Operators.logicalAnd,
+    Operators.logicalOr,
+    Operators.equals,
+    Operators.notEquals,
+    Operators.lessThan,
+    Operators.lessEqualsThan,
+    Operators.greaterThan,
+    Operators.greaterEqualsThan,
+    Operators.cast,
+    Operators.conditional,
+    Operators.addressOf,
+    Operators.indirection,
+    Operators.fieldAccess,
+    Operators.indirectFieldAccess,
+    Operators.indirectIndexAccess,
+    Operators.sizeOf
   )
 
   private def declarationType(declaration: Declaration): String = declaration match {
@@ -209,7 +244,12 @@ final class ConditionAwareReachability(
       case Vector(value) if declaration.nonEmpty => state.locals.getOrElse(value.id, unknown)
       case _                                     => unknown
     }
-    tracked.copy(observedTruth = declaration.flatMap(value => state.truths.get(value.id)))
+    tracked.copy(observedTruth = declaration.flatMap { value =>
+      sharedStorage.key(value) match {
+        case Some(key) => state.sharedTruths.get(key)
+        case None      => state.truths.get(value.id)
+      }
+    })
   }
 
   private def literal(node: Literal): Tracked = literals.getOrElseUpdate(
@@ -366,13 +406,19 @@ final class ConditionAwareReachability(
     terminates: (Call, Vector[ScalarValue]) => Boolean
   ): ConditionResult = {
     require(assumptions.keys.forall(_.method.id == root.id))
-    case class Key(method: Method, inputs: Vector[Tracked], recursive: Boolean = false)
+    case class Key(
+      method: Method,
+      inputs: Vector[Tracked],
+      sharedFacts: SharedFacts = Map.empty,
+      recursive: Boolean = false
+    )
     class Context(val id: Int, val key: Key, var inputs: Vector[Tracked], val spine: Vector[Call]) {
-      var result: Option[Tracked] = None
-      var resultUncertain         = false
-      val parents                 = mutable.Set.empty[Int]
-      var uncertain               = key.recursive
-      val matches                 = mutable.Map.empty[Long, ConditionMatch]
+      var result: Option[Tracked]                = None
+      var resultSharedFacts: Option[SharedFacts] = None
+      var resultUncertain                        = false
+      val parents                                = mutable.Set.empty[Int]
+      var uncertain                              = key.recursive
+      val matches                                = mutable.Map.empty[Long, ConditionMatch]
     }
     val contexts     = mutable.ArrayBuffer.empty[Context]
     val indexed      = mutable.Map.empty[Key, Context]
@@ -419,13 +465,21 @@ final class ConditionAwareReachability(
       found
     }
 
-    def invoke(owner: Context, call: Call, method: Method, inputs: Vector[Tracked], uncertain: Boolean): Context = {
+    def invoke(
+      owner: Context,
+      call: Call,
+      method: Method,
+      inputs: Vector[Tracked],
+      sharedFacts: SharedFacts,
+      uncertain: Boolean
+    ): Context = {
       val sameMethod        = ancestor(owner, method)
       val constantArguments = call.argument.forall(_.ast.isIdentifier.isEmpty)
+      val entryFacts        = if (sameMethod.nonEmpty) Map.empty[SharedStorageKey, Boolean] else sharedFacts
       val (key, initial)    = sameMethod match {
         case Some(previous) if previous.inputs != inputs && !constantArguments =>
           Key(method, Vector.empty, recursive = true) -> previous.inputs.zip(inputs).map((a, b) => a.join(b))
-        case _ => Key(method, inputs) -> inputs
+        case _ => Key(method, inputs, entryFacts) -> inputs
       }
       val target = context(key, initial, owner.spine :+ call, uncertain || key.recursive)
       if (target.parents.add(owner.id)) pending += target.id
@@ -439,7 +493,8 @@ final class ConditionAwareReachability(
     def invalidate(state: State, ids: Set[Long]): State =
       state.updated(ids, _.copy(value = ScalarValue.Unknown, provenanceUnknown = true, observedTruth = None))
 
-    def invalidateEffects(state: State, ids: Set[Long]): State = invalidate(state, ids).copy(truths = Map.empty)
+    def invalidateEffects(state: State, ids: Set[Long]): State =
+      invalidate(state, ids).copy(truths = Map.empty, sharedTruths = Map.empty)
 
     def inputsFor(method: Method, call: Call, arguments: Vector[Tracked]): Vector[Tracked] = {
       val actuals = call.argument.toVector
@@ -456,8 +511,12 @@ final class ConditionAwareReachability(
     def refine(expression: Expression, state: State, truth: Boolean): State = {
       def remember(identifier: Identifier, current: State, nonzero: Boolean): State =
         stableDeclaration(identifier) match {
-          case Some(declaration) => current.copy(truths = current.truths.updated(declaration.id, nonzero))
-          case _                 => current
+          case Some(declaration) =>
+            sharedStorage.key(declaration) match {
+              case Some(key) => current.copy(sharedTruths = current.sharedTruths.updated(key, nonzero))
+              case None      => current.copy(truths = current.truths.updated(declaration.id, nonzero))
+            }
+          case _ => current
         }
 
       if (!purePredicate(expression)) state
@@ -564,8 +623,9 @@ final class ConditionAwareReachability(
         .map(local => local.id -> Tracked(evaluation.convert(ScalarValue.Unknown, local.typeFullName)))
         .toMap ++
         parameters.zip(current.inputs).map((parameter, input) => parameter.id -> input)
-      var returned        = Option.empty[Tracked]
-      var returnUncertain = false
+      var returned            = Option.empty[Tracked]
+      var returnedSharedFacts = Option.empty[SharedFacts]
+      var returnUncertain     = false
 
       def enqueue(node: CfgNode, state: State): Unit = {
         val joined = states.get(node.id).map(_.join(state)).getOrElse(state)
@@ -575,7 +635,9 @@ final class ConditionAwareReachability(
         }
       }
 
-      cfg.entryNode.foreach(node => enqueue(node, State(initialLocals, uncertain = current.uncertain)))
+      cfg.entryNode.foreach(node =>
+        enqueue(node, State(initialLocals, uncertain = current.uncertain, sharedTruths = current.key.sharedFacts))
+      )
 
       while (work.nonEmpty) {
         val (nodeId, node) = work.head
@@ -630,21 +692,22 @@ final class ConditionAwareReachability(
                     identifier.refsTo.toVector
                   }.flatten
                 else Vector.empty[Declaration]
-              val targets      = declarations.map(_.id).toSet
-              val writesShared = declarations.exists {
-                case local: Local => shared(local)
-                case _: Member    => true
-                case _            => false
-              }
-              val modified =
+              val targets       = declarations.map(_.id).toSet
+              val sharedTargets = declarations.flatMap(sharedStorage.key).toSet
+              val modified      =
                 if (increment && targets.isEmpty) invalidateEffects(before, escapedIds)
                 else if (increment) invalidate(before, targets)
                 else if (assignment && targets.nonEmpty)
                   before.updated(targets, _ => result)
                 else if (assignment) invalidateEffects(before, escapedIds)
-                else if (!purePredicate(call)) before.copy(truths = Map.empty)
+                else if (!readOnlyOperators(call.name))
+                  before.copy(truths = Map.empty, sharedTruths = Map.empty)
                 else before
-              val next = if (writesShared) modified.copy(truths = Map.empty) else modified
+              val unresolvedStorage = declarations.exists(_.isInstanceOf[Member]) ||
+                sharedTargets.exists(_.isInstanceOf[SharedStorageKey.DeclarationKey])
+              val next =
+                if (unresolvedStorage) invalidateEffects(modified, escapedIds)
+                else modified.copy(sharedTruths = modified.sharedTruths -- sharedTargets)
               Some(completed(call, next, result))
             } else {
               val targets     = call.callee.isNotStub.filterNot(_.isExternal).toVector.distinct
@@ -654,13 +717,25 @@ final class ConditionAwareReachability(
                 Some(completed(call, invalidated, unknown).copy(uncertain = true))
               } else {
                 val invoked = targets.map { target =>
-                  invoke(current, call, target, inputsFor(target, call, actuals), before.uncertain || targets.size != 1)
+                  invoke(
+                    current,
+                    call,
+                    target,
+                    inputsFor(target, call, actuals),
+                    before.sharedTruths,
+                    before.uncertain || targets.size != 1
+                  )
                 }
-                val results = invoked.flatMap(_.result)
+                val results       = invoked.flatMap(_.result)
+                val sharedResults = invoked
+                  .filter(_.result.nonEmpty)
+                  .map(_.resultSharedFacts.getOrElse(Map.empty))
+                  .reduceOption(commonFacts)
+                  .getOrElse(Map.empty)
                 results
                   .reduceOption(_.join(_))
                   .map(result =>
-                    completed(call, invalidated, result).copy(uncertain =
+                    completed(call, invalidated.copy(sharedTruths = sharedResults), result).copy(uncertain =
                       invalidated.uncertain || targets.size != 1 ||
                         invoked.exists(target => target.resultUncertain || target.result.isEmpty)
                     )
@@ -684,6 +759,11 @@ final class ConditionAwareReachability(
           case _: MethodReturn =>
             val value = before.returned.getOrElse(unknown)
             returned = Some(returned.map(_.join(value)).getOrElse(value))
+            returnedSharedFacts = Some(
+              returnedSharedFacts
+                .map(commonFacts(_, before.sharedTruths))
+                .getOrElse(before.sharedTruths)
+            )
             returnUncertain ||= before.uncertain
             None
           case _: Unknown => Some(invalidateEffects(before, escapedIds).copy(uncertain = true))
@@ -740,8 +820,17 @@ final class ConditionAwareReachability(
         case (None, value)      => value
         case (value, None)      => value
       }
-      if (joined != current.result || (returnUncertain && !current.resultUncertain)) {
+      val joinedSharedFacts = (current.resultSharedFacts, returnedSharedFacts) match {
+        case (Some(left), Some(right)) => Some(commonFacts(left, right))
+        case (None, value)             => value
+        case (value, None)             => value
+      }
+      if (
+        joined != current.result || joinedSharedFacts != current.resultSharedFacts ||
+        (returnUncertain && !current.resultUncertain)
+      ) {
         current.result = joined
+        current.resultSharedFacts = joinedSharedFacts
         current.resultUncertain ||= returnUncertain
         pending ++= current.parents
       }

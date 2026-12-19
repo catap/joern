@@ -36,6 +36,173 @@ class ConditionAwareReachabilityTests extends C2CpgSuite {
 
   "Condition-aware interprocedural reachability" should {
 
+    "propagate shared guards into helpers without changing unknown entry state" in {
+      val cpg = code(declarations + """
+        |int ready;
+        |struct context { int amount; };
+        |void shared_helper(struct context *ctx) {
+        |  int amount = ctx->amount + 1;
+        |  if (!ready)
+        |    malloc(16, 0, M_WAITOK);
+        |}
+        |void shared_guard_activate(int act) {
+        |  struct context ctx = { 0 };
+        |  if (act == DVACT_RESUME && ready)
+        |    shared_helper(&ctx);
+        |  if (act == DVACT_WAKEUP)
+        |    shared_helper(&ctx);
+        |}
+        |""".stripMargin)
+
+      reach(cpg, "shared_guard_activate", 2).matches shouldBe empty
+      flags(reach(cpg, "shared_guard_activate", 3)) shouldBe Set(Some(BigInt(1)))
+    }
+
+    "invalidate shared guards when a callee writes or invokes an unknown function" in {
+      val cpg = code(declarations + """
+        |int ready;
+        |void unknown_change(void);
+        |void reset_ready(void) { ready = 0; }
+        |void changed_shared_helper(void) {
+        |  reset_ready();
+        |  if (!ready)
+        |    malloc(16, 0, M_WAITOK);
+        |}
+        |void unknown_shared_helper(void) {
+        |  unknown_change();
+        |  if (!ready)
+        |    malloc(32, 0, M_WAITOK);
+        |}
+        |void changed_shared_activate(int act) {
+        |  if (act == DVACT_RESUME && ready)
+        |    changed_shared_helper();
+        |}
+        |void unknown_shared_activate(int act) {
+        |  if (act == DVACT_RESUME && ready)
+        |    unknown_shared_helper();
+        |}
+        |""".stripMargin)
+
+      flags(reach(cpg, "changed_shared_activate", 2)) shouldBe Set(Some(BigInt(1)))
+      flags(reach(cpg, "unknown_shared_activate", 2)) shouldBe Set(Some(BigInt(1)))
+    }
+
+    "retain shared guards after a read-only helper and invalidate them after an alias write" in {
+      val cpg = code(declarations + """
+        |int ready;
+        |int unrelated;
+        |void read_ready(void) {
+        |  int copy = ready;
+        |  unrelated = copy;
+        |}
+        |void reset_alias(int *value) { *value = 0; }
+        |void returned_shared_activate(int act) {
+        |  if (act == DVACT_RESUME && ready) {
+        |    read_ready();
+        |    if (!ready)
+        |      malloc(16, 0, M_WAITOK);
+        |  }
+        |}
+        |void aliased_shared_activate(int act) {
+        |  if (act == DVACT_RESUME && ready) {
+        |    reset_alias(&ready);
+        |    if (!ready)
+        |      malloc(16, 0, M_WAITOK);
+        |  }
+        |}
+        |""".stripMargin)
+
+      reach(cpg, "returned_shared_activate", 2).matches shouldBe empty
+      flags(reach(cpg, "aliased_shared_activate", 2)) shouldBe Set(Some(BigInt(1)))
+    }
+
+    "invalidate shared guards through a block extern declared before the definition" in {
+      val cpg = code(declarations + """
+        |void clear_external(void) {
+        |  extern int ready;
+        |  ready = 0;
+        |}
+        |int ready;
+        |void block_extern_activate(int act) {
+        |  if (act == DVACT_RESUME && ready) {
+        |    clear_external();
+        |    if (!ready)
+        |      malloc(16, 0, M_WAITOK);
+        |  }
+        |}
+        |""".stripMargin)
+
+      flags(reach(cpg, "block_extern_activate", 2)) shouldBe Set(Some(BigInt(1)))
+    }
+
+    "keep a helper's local shadow separate from a shared guard" in {
+      val cpg = code(declarations + """
+        |int ready;
+        |void shadowed_shared_helper(void) {
+        |  int ready = 0;
+        |  if (!ready)
+        |    malloc(16, 0, M_WAITOK);
+        |}
+        |void shadowed_shared_activate(int act) {
+        |  if (act == DVACT_RESUME && ready)
+        |    shadowed_shared_helper();
+        |}
+        |""".stripMargin)
+
+      flags(reach(cpg, "shadowed_shared_activate", 2)) shouldBe Set(Some(BigInt(1)))
+    }
+
+    "propagate an external shared guard across translation units" in {
+      val cpg = code(
+        declarations + """
+        |#include "shared.h"
+        |void external_shared_helper(void);
+        |void external_shared_activate(int act) {
+        |  if (act == DVACT_RESUME && ready)
+        |    external_shared_helper();
+        |}
+        |""".stripMargin,
+        "caller.c"
+      ).moreCode(
+        declarations + """
+        |#include "shared.h"
+        |void external_shared_helper(void) {
+        |  if (!ready)
+        |    malloc(16, 0, M_WAITOK);
+        |}
+        |""".stripMargin,
+        "helper.c"
+      ).moreCode("extern int ready;", "shared.h")
+        .moreCode("int ready;", "storage.c")
+
+      reach(cpg, "external_shared_activate", 2).matches shouldBe empty
+    }
+
+    "keep same-named static storage in different files separate" in {
+      val cpg = code(
+        declarations + """
+        |static int ready = 1;
+        |void static_shared_helper(void);
+        |void static_shared_activate(int act) {
+        |  if (act == DVACT_RESUME && ready)
+        |    static_shared_helper();
+        |}
+        |""".stripMargin,
+        "caller.c"
+      ).moreCode(
+        declarations + """
+        |static int ready;
+        |void static_shared_helper(void) {
+        |  if (!ready)
+        |    malloc(16, 0, M_WAITOK);
+        |}
+        |""".stripMargin,
+        "helper.c"
+      )
+
+      flags(reach(cpg, "static_shared_activate", 2)) shouldBe Set(Some(BigInt(1)))
+    }
+
     "retain clear mapping flag bits through integer typedefs" in {
       val cpg = code(declarations + """
         |typedef int protection_t;
