@@ -516,7 +516,6 @@ final class ConditionAwareReachability(
     val declaration = stableDeclaration(identifier)
     val referenced  = identifier.refsTo.toVector
     val previous    = referenced match {
-      case Vector(member: Member)                => constant(member, seen)
       case Vector(local: Local) if shared(local) => unknown
       case Vector(value) if declaration.nonEmpty => state.locals.getOrElse(value.id, unknown)
       case _                                     => unknown
@@ -580,7 +579,7 @@ final class ConditionAwareReachability(
       val initializers = member.astParent.astChildren
         .collect { case method: Method if method.name == "<clinit>" => method }
         .flatMap(_.call.nameExact(Operators.assignment))
-        .filter(assignment => Iterator(assignment.argument(1)).isIdentifier.refsTo.contains(member))
+        .filter(assignment => Iterator(assignment.argument(1)).isCall.referencedMember.contains(member))
         .map(_.argument(2))
         .toVector
       initializers match {
@@ -726,6 +725,8 @@ final class ConditionAwareReachability(
         val target = call.argument.headOption.flatMap(location(_, state, seen))
         if (target.nonEmpty) scalar.copy(pointer = target, observedTruth = Some(true), unknownFunction = false)
         else arguments.headOption.filter(_.functions.nonEmpty).getOrElse(scalar)
+      case Operators.fieldAccess if call.argumentOption(1).exists(_.isInstanceOf[TypeRef]) =>
+        call.referencedMember.map(constant(_, seen)).reduceOption(_.join(_)).getOrElse(scalar)
       case Operators.fieldAccess | Operators.indirectFieldAccess | Operators.indirection |
           Operators.indirectIndexAccess | Operators.indexAccess =>
         val cell = location(call, state, seen)
