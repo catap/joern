@@ -37,7 +37,9 @@ final class ConditionAwareReachability(
   cpg: Cpg,
   integerTypes: Map[String, (Int, Boolean)] = Map("int" -> (32, true), "unsigned int" -> (32, false)),
   source: Call => Boolean = _ => true,
-  fixedGlobals: Map[Declaration, BigInt] = Map.empty
+  fixedGlobals: Map[Declaration, BigInt] = Map.empty,
+  intrinsics: Call => Option[ConditionIntrinsic] = _ => None,
+  postconditions: Call => Vector[ConditionPostcondition] = _ => Vector.empty
 ) {
   private lazy val evaluation                      = new ScalarEvaluation(integerTypes, typeAliases)
   private implicit val callResolver: ICallResolver = NoResolve
@@ -63,6 +65,8 @@ final class ConditionAwareReachability(
   private val stableDeclarations  = mutable.Map.empty[Long, Option[Declaration]]
   private val stableTypes         = mutable.Map.empty[String, Boolean]
   private val purePredicates      = mutable.Map.empty[Long, Boolean]
+  private val intrinsicModels     = mutable.Map.empty[Long, Option[ConditionIntrinsic]]
+  private val modeledTypes        = mutable.Map.empty[String, String]
   private lazy val typeAliases    = cpg.typeDecl
     .filter(_.aliasTypeFullName.nonEmpty)
     .toVector
@@ -190,10 +194,41 @@ final class ConditionAwareReachability(
     case _                                                      => None
   }
 
+  private def intrinsic(call: Call): Option[ConditionIntrinsic] =
+    intrinsicModels.getOrElseUpdate(
+      call.id, {
+        val model = intrinsics(call)
+        if (model.nonEmpty && call.dispatchType == DispatchTypes.INLINED) {
+          require(
+            call.argument.isEmpty && Set(call.name, call.name + "()")(call.code),
+            s"Intrinsic requires a complete zero-argument macro invocation: ${call.code}"
+          )
+        }
+        model
+      }
+    )
+
+  private def modeledAddress(target: ConditionObject): MemoryAddress = {
+    val previous = modeledTypes.getOrElseUpdate(target.name, target.typeFullName)
+    require(previous == target.typeFullName, s"Conflicting modeled object types: ${target.name}")
+    MemoryAddress(MemoryObject.ModeledObject(target.name, target.typeFullName))
+  }
+
+  private def intrinsicValue(call: Call): Tracked = intrinsic(call) match {
+    case Some(ConditionIntrinsic.StablePointer(target)) =>
+      unknown.copy(pointer = Some(modeledAddress(target)), observedTruth = Some(true), unknownFunction = false)
+    case _ => unknown
+  }
+
   private def plan(method: Method): MethodPlan = plans.getOrElseUpdate(
     method, {
       val cfg =
-        new CfgCreator(method, io.shiftleft.codepropertygraph.generated.Cpg.newDiffGraphBuilder, forExecution = true)
+        new CfgCreator(
+          method,
+          io.shiftleft.codepropertygraph.generated.Cpg.newDiffGraphBuilder,
+          forExecution = true,
+          modeled = call => intrinsic(call).nonEmpty
+        )
           .build()
       MethodPlan(
         cfg,
@@ -318,11 +353,12 @@ final class ConditionAwareReachability(
   }
 
   private def cellType(address: MemoryAddress): Option[String] = {
-    val declaration = address.root match {
-      case MemoryObject.FrameObject(_, declaration) => Some(declaration)
-      case MemoryObject.SharedObject(key)           => sharedDeclarations.get(key)
+    val typeName = address.root match {
+      case MemoryObject.FrameObject(_, declaration) => Some(declarationType(declaration))
+      case MemoryObject.SharedObject(key)           => sharedDeclarations.get(key).map(declarationType)
+      case MemoryObject.ModeledObject(_, name)      => Some(name)
     }
-    address.path.foldLeft(declaration.map(declarationType)) { (current, element) =>
+    address.path.foldLeft(typeName) { (current, element) =>
       element match {
         case MemoryElement.Field(name) =>
           for {
@@ -337,6 +373,7 @@ final class ConditionAwareReachability(
 
   private def overlaps(left: MemoryAddress, right: MemoryAddress): Boolean = {
     if (!left.overlaps(right)) false
+    else if (left.root != right.root) true
     else {
       val prefix = left.path.zip(right.path).takeWhile((a, b) => a == b).map(_._1)
       (left.path.lift(prefix.size), right.path.lift(prefix.size)) match {
@@ -402,11 +439,15 @@ final class ConditionAwareReachability(
 
   private def expressionType(expression: Expression): String = expression match {
     case node: Identifier => node.typeFullName
-    case node: Call       => node.typeFullName
-    case node: Literal    => node.typeFullName
-    case node: MethodRef  => node.typeFullName
-    case node: Block      => node.typeFullName
-    case _                => "ANY"
+    case node: Call       =>
+      intrinsic(node) match {
+        case Some(ConditionIntrinsic.StablePointer(target)) => target.typeFullName + "*"
+        case _                                              => node.typeFullName
+      }
+    case node: Literal   => node.typeFullName
+    case node: MethodRef => node.typeFullName
+    case node: Block     => node.typeFullName
+    case _               => "ANY"
   }
 
   private def canonicalType(name: String, seen: Set[String] = Set.empty): Option[String] = {
@@ -551,6 +592,8 @@ final class ConditionAwareReachability(
 
   private def read(expression: Expression, state: State, seen: Set[Long]): Tracked = {
     if (seen(expression.id)) unknown
+    else if (expression.isInstanceOf[Call] && intrinsic(expression.asInstanceOf[Call]).nonEmpty)
+      intrinsicValue(expression.asInstanceOf[Call])
     else if (expression.isInstanceOf[Call] && expression.asInstanceOf[Call].dispatchType == DispatchTypes.INLINED) {
       val call  = expression.asInstanceOf[Call]
       val style = call.tag.nameExact("MACRO_STYLE").value.toVector
@@ -789,7 +832,8 @@ final class ConditionAwareReachability(
       uncertain: Boolean
     ): Context = {
       def stablePointer(value: Tracked): Boolean = value.pointer.exists { address =>
-        address.root.isInstanceOf[MemoryObject.SharedObject] &&
+        (address.root.isInstanceOf[MemoryObject.SharedObject] ||
+          address.root.isInstanceOf[MemoryObject.ModeledObject]) &&
         address.path.forall(_.isInstanceOf[MemoryElement.Field])
       }
       val sameMethod = ancestor(owner, method)
@@ -832,7 +876,12 @@ final class ConditionAwareReachability(
 
     def memoryFor(inputs: Vector[Tracked], state: State): Memory = {
       var roots = inputs.flatMap(_.pointer.map(_.root)).toSet ++
-        state.memory.keys.collect { case cell if cell.root.isInstanceOf[MemoryObject.SharedObject] => cell.root }
+        state.memory.keys.collect {
+          case cell
+              if cell.root.isInstanceOf[MemoryObject.SharedObject] ||
+                cell.root.isInstanceOf[MemoryObject.ModeledObject] =>
+            cell.root
+        }
       var previous = Set.empty[MemoryObject]
       while (previous != roots) {
         previous = roots
@@ -863,6 +912,7 @@ final class ConditionAwareReachability(
         }
         val shared = cell.root match {
           case MemoryObject.SharedObject(key) => modified.sharedTruths - key
+          case _: MemoryObject.ModeledObject  => Map.empty[SharedStorageKey, Boolean]
           case _                              => modified.sharedTruths
         }
         val remaining = modified.memory.filterNot((address, _) => overlaps(cell, address))
@@ -874,6 +924,30 @@ final class ConditionAwareReachability(
         )
       }
     }
+
+    def applyPostconditions(call: Call, arguments: Vector[ScalarValue], state: State): State =
+      postconditions(call).foldLeft(state) { (current, postcondition) =>
+        postcondition
+          .value(arguments)
+          .map { value =>
+            val cell =
+              modeledAddress(postcondition.target).copy(path = Vector(MemoryElement.Field(postcondition.field)))
+            val typeName = cellType(cell)
+            require(typeName.exists(observableType(_)), s"Unresolved postcondition field: $cell")
+            val expected = evaluation.convert(value, typeName.get)
+            val previous = stored(cell, current, Set(call.id)).getOrElse(unknown)
+            val actual   = evaluation.convert(previous.value, typeName.get)
+            require(
+              (actual.knownZero & expected.knownOne) == 0 && (actual.knownOne & expected.knownZero) == 0,
+              s"Postcondition contradicts the returned state: $cell"
+            )
+            val refined = previous.copy(value =
+              ScalarValue(actual.knownZero | expected.knownZero, actual.knownOne | expected.knownOne, actual.width)
+            )
+            current.copy(memory = current.memory.updated(cell, refined))
+          }
+          .getOrElse(current)
+      }
 
     def designator(call: Call): Boolean = call.astParent match {
       case block: Block =>
@@ -1096,6 +1170,8 @@ final class ConditionAwareReachability(
                 case None => Some(next)
               }
               Some(completed(call, invalidateEffects(before, escapedIds), unknown))
+            } else if (intrinsic(call).nonEmpty) {
+              Some(applyPostconditions(call, argumentValues, completed(call, before, intrinsicValue(call))))
             } else if (call.dispatchType == DispatchTypes.INLINED) {
               Some(before)
             } else if (call.name.startsWith("<operator") && call.dispatchType != DispatchTypes.DYNAMIC_DISPATCH) {
@@ -1147,7 +1223,14 @@ final class ConditionAwareReachability(
               val opaque      = targets.isEmpty || (dynamic && receiver.exists(_.unresolvedFunction))
               val invalidated = invalidateEffects(before, escapedIds)
               if (opaque) unknownCalls += call
-              if (targets.isEmpty) Some(completed(call, invalidated, unknown).copy(uncertain = true))
+              if (targets.isEmpty)
+                Some(
+                  applyPostconditions(
+                    call,
+                    argumentValues,
+                    completed(call, invalidated, unknown).copy(uncertain = true)
+                  )
+                )
               else {
                 val entryMemory = memoryFor(actuals, before)
                 val invoked     = targets.map { target =>
@@ -1180,17 +1263,21 @@ final class ConditionAwareReachability(
                 results
                   .reduceOption(_.join(_))
                   .map(result =>
-                    completed(
+                    applyPostconditions(
                       call,
-                      invalidated.copy(
-                        sharedTruths = if (opaque) Map.empty else sharedResults,
-                        memory = remaining ++ (if (opaque) Map.empty else returnedMemory),
-                        opaqueEffects = before.opaqueEffects || opaqueResult
-                      ),
-                      result
-                    ).copy(uncertain =
-                      invalidated.uncertain || targets.size != 1 ||
-                        invoked.exists(target => target.resultUncertain || target.result.isEmpty)
+                      argumentValues,
+                      completed(
+                        call,
+                        invalidated.copy(
+                          sharedTruths = if (opaque) Map.empty else sharedResults,
+                          memory = remaining ++ (if (opaque) Map.empty else returnedMemory),
+                          opaqueEffects = before.opaqueEffects || opaqueResult
+                        ),
+                        result
+                      ).copy(uncertain =
+                        invalidated.uncertain || targets.size != 1 ||
+                          invoked.exists(target => target.resultUncertain || target.result.isEmpty)
+                      )
                     )
                   )
               }

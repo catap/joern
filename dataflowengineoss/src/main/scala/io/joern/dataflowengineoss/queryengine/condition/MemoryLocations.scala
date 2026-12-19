@@ -9,6 +9,7 @@ private[condition] sealed trait MemoryObject
 private[condition] object MemoryObject {
   final case class FrameObject(context: Int, declaration: Declaration) extends MemoryObject
   final case class SharedObject(key: SharedStorageKey)                 extends MemoryObject
+  final case class ModeledObject(name: String, typeFullName: String)   extends MemoryObject
 }
 
 private[condition] sealed trait MemoryElement
@@ -22,7 +23,12 @@ private[condition] object MemoryElement {
 private[condition] final case class MemoryAddress(root: MemoryObject, path: Vector[MemoryElement] = Vector.empty) {
   def isExact: Boolean = !path.contains(MemoryElement.UnknownIndex)
 
-  def overlaps(other: MemoryAddress): Boolean = root == other.root
+  def overlaps(other: MemoryAddress): Boolean = root == other.root || ((root, other.root) match {
+    case (_: MemoryObject.ModeledObject, _: MemoryObject.FrameObject)            => false
+    case (_: MemoryObject.FrameObject, _: MemoryObject.ModeledObject)            => false
+    case (_: MemoryObject.ModeledObject, _) | (_, _: MemoryObject.ModeledObject) => true
+    case _                                                                       => false
+  })
 }
 
 private[condition] object MemoryLocations {
