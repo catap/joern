@@ -152,7 +152,9 @@ final class ConditionAwareReachability(
       }
       State(
         merged(locals, other.locals),
-        merged(values, other.values),
+        other.values.foldLeft(values) { case (cached, (id, value)) =>
+          cached.updated(id, cached.get(id).map(_.join(value)).getOrElse(value))
+        },
         (returned, other.returned) match {
           case (Some(a), Some(b)) => Some(a.join(b))
           case (None, None)       => None
